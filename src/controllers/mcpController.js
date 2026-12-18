@@ -5,6 +5,8 @@ const { ALLOWED_ORIGINS } = require("../config");
 // the older initialize-based versions, so clients on either side connect.
 const SUPPORTED = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"];
 
+const NAMED_METHODS = new Set(["tools/call", "resources/read", "prompts/get"]);
+
 const ctx = {
   supportedVersions: SUPPORTED,
   serverInfo: { name: "voosh-db-mcp", version: "1.0.0" },
@@ -17,10 +19,18 @@ const fail = (res, status, code, message, data) =>
     error: { code, message, ...(data !== undefined && { data }) },
   });
 
-// Returns true when it already sent an error response. Deliberately lenient:
-// only origin and a known-bad version header are refused. Missing
-// MCP-Protocol-Version means an older client (spec default 2025-03-26).
-function rejectInvalid(req, res) {
+// Header values that are not plain ASCII are sent as "=?base64?...?=".
+const decodeHeader = (v) => {
+  const m = /^=\?base64\?(.*)\?=$/.exec(v);
+  return m ? Buffer.from(m[1], "base64").toString("utf8") : v;
+};
+
+// Returns true when it already sent an error response. Lenient for older
+// clients: a missing MCP-Protocol-Version means pre-2026 (spec default
+// 2025-03-26), and Mcp-Method/Mcp-Name are optional. But a routing header
+// that IS present must match the body, so a gateway that routes or authorizes
+// on headers can't be steered to a different tool than the one executed.
+function rejectInvalid(req, res, message) {
   const origin = req.get("origin");
   if (origin && !ALLOWED_ORIGINS.includes(origin)) {
     fail(res, 403, -32000, "Forbidden: origin not allowed");
@@ -34,6 +44,23 @@ function rejectInvalid(req, res) {
     });
     return true;
   }
+
+  const mismatch = (what) => {
+    fail(res, 400, -32020, `Header mismatch: ${what}`);
+    return true;
+  };
+  const strict = header === SUPPORTED[0];
+  const method = req.get("mcp-method");
+  if ((strict || method !== undefined) && method !== message.method) {
+    return mismatch("Mcp-Method differs from body");
+  }
+  const name = req.get("mcp-name");
+  if (NAMED_METHODS.has(message.method) && (strict || name !== undefined)) {
+    const bodyName = message.params?.name ?? message.params?.uri;
+    if (name === undefined || decodeHeader(name) !== bodyName) {
+      return mismatch("Mcp-Name differs from body");
+    }
+  }
   return false;
 }
 
@@ -43,7 +70,7 @@ async function handlePost(req, res) {
   if (!message || Array.isArray(message) || message.jsonrpc !== "2.0" || !message.method) {
     return fail(res, 400, -32600, "Invalid Request: expected a single JSON-RPC message");
   }
-  if (rejectInvalid(req, res)) return;
+  if (rejectInvalid(req, res, message)) return;
 
   const response = await handleMessage(message, ctx);
   if (!response) return res.status(202).end();
