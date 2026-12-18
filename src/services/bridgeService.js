@@ -88,6 +88,24 @@ async function handleMessage(message, ctx) {
 
   try {
     switch (method) {
+      // Pre-2026 clients open with initialize; answer with their version if we
+      // speak it, else our newest (the client then decides whether to continue).
+      case "initialize": {
+        const asked = message.params?.protocolVersion;
+        return {
+          jsonrpc: "2.0",
+          id,
+          result: {
+            protocolVersion: ctx.supportedVersions.includes(asked) ? asked : ctx.supportedVersions[0],
+            capabilities: { tools: {} },
+            serverInfo: ctx.serverInfo,
+          },
+        };
+      }
+
+      case "ping":
+        return { jsonrpc: "2.0", id, result: {} };
+
       case "server/discover":
         return {
           jsonrpc: "2.0",
